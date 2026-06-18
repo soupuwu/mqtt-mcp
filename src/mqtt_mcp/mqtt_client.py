@@ -1,7 +1,9 @@
 """Async MQTT Client."""
 
 import asyncio
+import fnmatch
 import socket
+from datetime import datetime, timezone
 
 import paho.mqtt.client as mqtt
 
@@ -119,16 +121,22 @@ class AsyncMQTTClient:
         await asyncio.sleep(0.1)  # Give time for disconnect to complete
 
     async def receive(self, topic: str, timeout: int = 60, qos: int = 1) -> str:
+        """Receive a single message from a topic.
+
+        Supports MQTT wildcard patterns:
+        - '+' matches a single level (e.g., 'sensors/+/temperature')
+        - '#' matches any number of levels (e.g., 'sensors/#')
+        """
         loop = asyncio.get_running_loop()
         self.future = loop.create_future()
 
         # Store original message callback if it exists
         original_on_message = getattr(self.client, "on_message", None)
 
-        # Set up message callback that filters by topic
+        # Set up message callback that filters by topic (supports wildcards)
         def on_message(client, userdata, message):
-            # Check if this message matches our topic
-            if message.topic == topic and self.future and not self.future.done():
+            # Check if this message matches our topic (supports wildcards)
+            if fnmatch.fnmatch(message.topic, topic) and self.future and not self.future.done():
                 try:
                     message_str = message.payload.decode()
                     loop.call_soon_threadsafe(self.future.set_result, message_str)
@@ -187,6 +195,184 @@ class AsyncMQTTClient:
             if original_on_subscribe:
                 self.client.on_subscribe = original_on_subscribe
             self.future = None
+
+    async def list_topics(
+        self,
+        pattern: str = "#",
+        timeout: int = 5,
+        qos: int = 1,
+    ) -> list[dict]:
+        """List MQTT topics matching a pattern by subscribing with a wildcard.
+
+        Args:
+            pattern: MQTT topic pattern (supports '#' and '+')
+            timeout: Seconds to listen for messages
+            qos: Quality of Service level
+
+        Returns:
+            List of dicts with topic, payload, and timestamp for each message received.
+        """
+        loop = asyncio.get_running_loop()
+        messages: list[dict] = []
+        message_event = asyncio.Event()
+
+        # Store original message callback if it exists
+        original_on_message = getattr(self.client, "on_message", None)
+
+        def on_message(client, userdata, message):
+            try:
+                payload = message.payload.decode(errors="replace")
+            except Exception:
+                payload = message.payload.hex()
+            messages.append({
+                "topic": message.topic,
+                "payload": payload,
+                "qos": message.qos,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+            message_event.set()
+            # Call original callback if it exists
+            if original_on_message:
+                original_on_message(client, userdata, message)
+
+        # Set up subscription callback
+        subscription_future = loop.create_future()
+        original_on_subscribe = getattr(self.client, "on_subscribe", None)
+
+        def on_subscribe(client, userdata, mid, granted_qos, properties=None, *args):
+            if not subscription_future.done():
+                loop.call_soon_threadsafe(subscription_future.set_result, True)
+            if original_on_subscribe:
+                original_on_subscribe(client, userdata, mid, granted_qos, properties)
+
+        # Register callbacks
+        self.client.on_subscribe = on_subscribe
+        self.client.on_message = on_message
+
+        # Subscribe to the pattern
+        result, mid = self.client.subscribe(pattern, qos=qos)
+        if result != mqtt.MQTT_ERR_SUCCESS:
+            if original_on_message:
+                self.client.on_message = original_on_message
+            if original_on_subscribe:
+                self.client.on_subscribe = original_on_subscribe
+            raise RuntimeError(f"Subscribe failed with code {result}")
+
+        # Wait for subscription to be acknowledged
+        try:
+            await asyncio.wait_for(subscription_future, timeout=2.0)
+        except asyncio.TimeoutError:
+            pass
+
+        await asyncio.sleep(0.2)
+
+        # Listen for messages within the timeout window
+        if timeout > 0:
+            try:
+                await asyncio.wait_for(message_event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+
+        # Unsubscribe and clean up
+        self.client.unsubscribe(mid)
+        if original_on_message:
+            self.client.on_message = original_on_message
+        elif hasattr(self.client, "on_message"):
+            self.client.on_message = None
+        if original_on_subscribe:
+            self.client.on_subscribe = original_on_subscribe
+
+        return messages
+
+    async def subscribe(
+        self,
+        topic: str,
+        timeout: int = 10,
+        max_messages: int = 100,
+        qos: int = 1,
+    ) -> list[dict]:
+        """Subscribe to a topic pattern and collect messages.
+
+        Args:
+            topic: MQTT topic pattern (supports '#' and '+')
+            timeout: Seconds to listen (0 = wait for max_messages)
+            max_messages: Maximum number of messages to collect
+            qos: Quality of Service level
+
+        Returns:
+            List of dicts with topic, payload, and timestamp for each message.
+        """
+        loop = asyncio.get_running_loop()
+        messages: list[dict] = []
+
+        # Store original message callback if it exists
+        original_on_message = getattr(self.client, "on_message", None)
+
+        def on_message(client, userdata, message):
+            try:
+                payload = message.payload.decode(errors="replace")
+            except Exception:
+                payload = message.payload.hex()
+            messages.append({
+                "topic": message.topic,
+                "payload": payload,
+                "qos": message.qos,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+            # Call original callback if it exists
+            if original_on_message:
+                original_on_message(client, userdata, message)
+
+        # Set up subscription callback
+        subscription_future = loop.create_future()
+        original_on_subscribe = getattr(self.client, "on_subscribe", None)
+
+        def on_subscribe(client, userdata, mid, granted_qos, properties=None, *args):
+            if not subscription_future.done():
+                loop.call_soon_threadsafe(subscription_future.set_result, True)
+            if original_on_subscribe:
+                original_on_subscribe(client, userdata, mid, granted_qos, properties)
+
+        # Register callbacks
+        self.client.on_subscribe = on_subscribe
+        self.client.on_message = on_message
+
+        # Subscribe to the topic
+        result, mid = self.client.subscribe(topic, qos=qos)
+        if result != mqtt.MQTT_ERR_SUCCESS:
+            if original_on_message:
+                self.client.on_message = original_on_message
+            if original_on_subscribe:
+                self.client.on_subscribe = original_on_subscribe
+            raise RuntimeError(f"Subscribe failed with code {result}")
+
+        # Wait for subscription to be acknowledged
+        try:
+            await asyncio.wait_for(subscription_future, timeout=2.0)
+        except asyncio.TimeoutError:
+            pass
+
+        await asyncio.sleep(0.2)
+
+        # Listen for messages
+        if timeout > 0:
+            deadline = asyncio.get_event_loop().time() + timeout
+            while len(messages) < max_messages and asyncio.get_event_loop().time() < deadline:
+                await asyncio.sleep(0.1)
+        else:
+            while len(messages) < max_messages:
+                await asyncio.sleep(0.1)
+
+        # Unsubscribe and clean up
+        self.client.unsubscribe(mid)
+        if original_on_message:
+            self.client.on_message = original_on_message
+        elif hasattr(self.client, "on_message"):
+            self.client.on_message = None
+        if original_on_subscribe:
+            self.client.on_subscribe = original_on_subscribe
+
+        return messages
 
     async def publish(self, topic: str, message: str, qos: int = 1) -> None:
         result = self.client.publish(topic, message, qos=qos)
